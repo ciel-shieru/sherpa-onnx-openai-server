@@ -170,15 +170,28 @@ pub fn decode_audio_to_f32_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, i32)> {
         .spawn()
         .context("failed to start ffmpeg")?;
 
-    child
+    // Feed stdin from a dedicated thread while wait_with_output drains
+    // stdout/stderr concurrently. Writing inline would deadlock on uploads
+    // whose decoded output outgrows the stdout pipe buffer while ffmpeg is
+    // still reading our stdin.
+    let stdin = child
         .stdin
-        .as_mut()
-        .ok_or_else(|| anyhow!("failed to open ffmpeg stdin"))?
-        .write_all(bytes)
-        .context("failed to write upload to ffmpeg")?;
-    drop(child.stdin.take());
+        .take()
+        .ok_or_else(|| anyhow!("failed to open ffmpeg stdin"))?;
+    let data = bytes.to_vec();
+    let writer = std::thread::spawn(move || {
+        let mut stdin = stdin;
+        let _ = stdin.write_all(&data);
+        let _ = stdin.flush();
+    });
 
     let output = child.wait_with_output().context("failed to wait for ffmpeg")?;
+    // A writer error (e.g. EPIPE) means ffmpeg stopped reading before the
+    // upload was consumed; the exit-status check below reports the failure.
+    // A join error means the writer thread panicked, which we surface.
+    writer
+        .join()
+        .map_err(|_| anyhow!("ffmpeg upload writer thread panicked"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("ffmpeg failed to decode audio: {stderr}");
