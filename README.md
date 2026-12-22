@@ -163,6 +163,8 @@ https://github.com/ciel-shieru/sherpa-onnx-openai-server-image
 
 It publishes `ghcr.io/ciel-shieru/sherpa-onnx-openai-server-image:cuda`, built from this repository at a pinned commit against the official sherpa-onnx v2.0.4 CUDA prebuilt libraries (sha256-verified in the build).
 
+Note: the CI of this repository no longer publishes images. It runs the test suite and build-only Docker builds for both variants; publishing moved to the image pipeline repository above.
+
 Images:
 
 - `:cpu` is built with this crate's `native-shared` feature and links the official sherpa-onnx Linux x64 shared CPU prebuilt libraries.
