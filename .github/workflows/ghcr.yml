@@ -1,4 +1,4 @@
-name: Build and publish GHCR image
+name: Test and build images
 
 on:
   push:
@@ -14,10 +14,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
-
-env:
-  IMAGE_NAME: ghcr.io/${{ github.repository }}
 
 jobs:
   test:
@@ -29,7 +25,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
 
-  build-push-smoke:
+  # Build-only: this fork's CI no longer publishes images; the canonical
+  # Biohazard image is built by ciel-shieru/sherpa-onnx-openai-server-image.
+  # Building both variants still proves the Dockerfile works.
+  build:
     runs-on: ubuntu-22.04
     needs: test
     strategy:
@@ -37,28 +36,17 @@ jobs:
       matrix:
         include:
           - variant: cuda
-            runtime_image: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
+            runtime_image: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04@sha256:46cb48a4abfbc40c836fe57bc05a07101b6458fffc63bbdfd6a50db98c9358bd
             provider: cuda
             prebuilt_url: https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
-            tags: |
-              ghcr.io/${{ github.repository }}:cuda
-              ghcr.io/${{ github.repository }}:cuda-${{ github.sha }}
           - variant: cpu
-            runtime_image: debian:bookworm-slim
+            runtime_image: debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
             provider: cpu
             prebuilt_url: https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2
-            tags: |
-              ghcr.io/${{ github.repository }}:cpu
-              ghcr.io/${{ github.repository }}:cpu-${{ github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push ${{ matrix.variant }}
+      - name: Build ${{ matrix.variant }} (no push)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -66,8 +54,7 @@ jobs:
             RUNTIME_IMAGE=${{ matrix.runtime_image }}
             DEFAULT_PROVIDER=${{ matrix.provider }}
             SHERPA_ONNX_PREBUILT_URL=${{ matrix.prebuilt_url }}
-          push: true
-          tags: ${{ matrix.tags }}
+          push: false
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -76,30 +63,3 @@ jobs:
             org.opencontainers.image.sherpa-onnx.provider=${{ matrix.provider }}
           cache-from: type=gha,scope=${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
-      - name: Smoke test published image
-        env:
-          IMAGE_REF: ${{ env.IMAGE_NAME }}:${{ matrix.variant }}-${{ github.sha }}
-        run: |
-          docker pull "$IMAGE_REF"
-          docker run -d --name tts-smoke -p 8080:8080 \
-            -e MOCK_TTS=true \
-            -e MOCK_ASR=true \
-            -e SHERPA_ONNX_PROVIDER=cpu \
-            -e MODEL_DIR=/tmp/model \
-            "$IMAGE_REF"
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/healthz; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS http://127.0.0.1:8080/v1/audio/speech \
-            -H 'Content-Type: application/json' \
-            -d '{"model":"tts-1","voice":"alloy","input":"hello from ghcr","response_format":"wav"}' \
-            --output /tmp/speech.wav
-          test -s /tmp/speech.wav
-          curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
-            -F file=@/tmp/speech.wav \
-            -F model=qwen3-asr \
-            --output /tmp/transcription.json
-          grep -q 'this is a mock transcription' /tmp/transcription.json
