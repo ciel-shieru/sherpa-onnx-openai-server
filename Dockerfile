@@ -3,7 +3,7 @@
 ARG RUNTIME_IMAGE=nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
 ARG DEFAULT_PROVIDER=cuda
 
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.100.1-bookworm@sha256:0a933300da219c824fb1c34a4ffef9a6579eaab7ddbf175c3f8db68ddab345c6 AS builder
 WORKDIR /app
 
 ARG SHERPA_ONNX_PREBUILT_URL=

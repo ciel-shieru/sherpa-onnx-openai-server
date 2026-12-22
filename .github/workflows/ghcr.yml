@@ -24,7 +24,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.86
+      - uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100 branch; sherpa-onnx 2.0.4 lock needs rustc >= 1.89
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
 
@@ -38,14 +39,14 @@ jobs:
           - variant: cuda
             runtime_image: nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
             provider: cuda
-            prebuilt_url: https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.2/sherpa-onnx-v1.13.2-cuda-12.x-cudnn-9.x-linux-x64-gpu.tar.bz2
+            prebuilt_url: https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-cuda-12.x-cudnn-9.x-onnxruntime1.28.2-linux-x64-gpu.tar.bz2
             tags: |
               ghcr.io/${{ github.repository }}:cuda
               ghcr.io/${{ github.repository }}:cuda-${{ github.sha }}
           - variant: cpu
             runtime_image: debian:bookworm-slim
             provider: cpu
-            prebuilt_url: https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.2/sherpa-onnx-v1.13.2-linux-x64-shared-lib.tar.bz2
+            prebuilt_url: https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2
             tags: |
               ghcr.io/${{ github.repository }}:cpu
               ghcr.io/${{ github.repository }}:cpu-${{ github.sha }}
@@ -82,6 +83,8 @@ jobs:
           docker pull "$IMAGE_REF"
           docker run -d --name tts-smoke -p 8080:8080 \
             -e MOCK_TTS=true \
+            -e MOCK_ASR=true \
+            -e SHERPA_ONNX_PROVIDER=cpu \
             -e MODEL_DIR=/tmp/model \
             "$IMAGE_REF"
           for i in $(seq 1 30); do
@@ -95,3 +98,8 @@ jobs:
             -d '{"model":"tts-1","voice":"alloy","input":"hello from ghcr","response_format":"wav"}' \
             --output /tmp/speech.wav
           test -s /tmp/speech.wav
+          curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+            -F file=@/tmp/speech.wav \
+            -F model=qwen3-asr \
+            --output /tmp/transcription.json
+          grep -q 'this is a mock transcription' /tmp/transcription.json
