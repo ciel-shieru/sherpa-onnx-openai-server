@@ -127,19 +127,15 @@ impl AppConfig {
         };
 
         // ASR is enabled when ASR_MODEL_DIR is set. Without it the server stays
-        // TTS-only, exactly as before this feature existed.
+        // TTS-only, exactly as before this feature existed. MOCK_ASR=true also
+        // enables ASR (with the mock transcriber), so it must serve the same
+        // model aliases even without model files.
+        let mock_asr = env::var("MOCK_ASR").as_deref() == Ok("true");
         let (asr, asr_model_aliases) = if optional_env("ASR_MODEL_DIR").is_some() {
             let asr = AsrConfig::from_env()?;
-            let asr_model_aliases = parse_csv_env("ASR_MODEL_ALIASES").unwrap_or_else(|| {
-                DEFAULT_ASR_MODELS
-                    .iter()
-                    .map(|model| (*model).to_owned())
-                    .collect()
-            });
-            if asr_model_aliases.is_empty() {
-                bail!("ASR_MODEL_ALIASES must contain at least one model alias");
-            }
-            (Some(asr), asr_model_aliases)
+            (Some(asr), asr_model_aliases()?)
+        } else if mock_asr {
+            (None, asr_model_aliases()?)
         } else {
             (None, Vec::new())
         };
@@ -215,6 +211,19 @@ fn asr_model_path(env_key: &str, model_dir: &str, default_name: &str, must_be_fi
         bail!("{env_key} is not set and no default model file was found at {value}");
     }
     Ok(value)
+}
+
+fn asr_model_aliases() -> Result<Vec<String>> {
+    let aliases = parse_csv_env("ASR_MODEL_ALIASES").unwrap_or_else(|| {
+        DEFAULT_ASR_MODELS
+            .iter()
+            .map(|model| (*model).to_owned())
+            .collect()
+    });
+    if aliases.is_empty() {
+        bail!("ASR_MODEL_ALIASES must contain at least one model alias");
+    }
+    Ok(aliases)
 }
 
 fn load_voice_map() -> Result<HashMap<String, i32>> {
