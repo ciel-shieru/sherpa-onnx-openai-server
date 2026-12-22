@@ -1,4 +1,5 @@
 pub mod app;
+pub mod asr;
 pub mod audio;
 pub mod config;
 pub mod error;

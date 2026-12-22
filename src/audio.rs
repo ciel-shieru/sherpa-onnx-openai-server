@@ -135,6 +135,101 @@ fn encode_with_ffmpeg(audio: &SynthesizedAudio, output_format: &str) -> Result<V
     Ok(output.stdout)
 }
 
+
+/// Hard cap on a single audio upload accepted by /v1/audio/transcriptions.
+pub const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+/// Sample rate the transcriber consumes; ffmpeg resamples uploads to it.
+pub const TRANSCRIBE_SAMPLE_RATE: i32 = 16_000;
+
+/// Decode arbitrary audio bytes into mono 16 kHz f32 samples by piping them
+/// through ffmpeg. The runtime image ships ffmpeg.
+pub fn decode_audio_to_f32_16k_mono(bytes: &[u8]) -> Result<(Vec<f32>, i32)> {
+    if bytes.is_empty() {
+        bail!("audio upload is empty");
+    }
+
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start ffmpeg")?;
+
+    child
+        .stdin
+        .as_mut()
+        .ok_or_else(|| anyhow!("failed to open ffmpeg stdin"))?
+        .write_all(bytes)
+        .context("failed to write upload to ffmpeg")?;
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().context("failed to wait for ffmpeg")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg failed to decode audio: {stderr}");
+    }
+
+    let mut samples = Vec::with_capacity(output.stdout.len() / 4);
+    for chunk in output.stdout.chunks_exact(4) {
+        samples.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    if samples.is_empty() {
+        bail!("ffmpeg produced no audio samples");
+    }
+
+    Ok((samples, TRANSCRIBE_SAMPLE_RATE))
+}
+
+#[cfg(test)]
+fn ffmpeg_available() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn empty_upload_is_rejected() {
+        assert!(decode_audio_to_f32_16k_mono(&[]).is_err());
+    }
+
+    #[test]
+    fn decode_roundtrips_wav_when_ffmpeg_is_available() {
+        if !ffmpeg_available() {
+            eprintln!("skipping ffmpeg decode test: ffmpeg is not installed");
+            return;
+        }
+        let wav = float_pcm_to_wav(&[0.0, 0.25, -0.25, 0.5], 16_000).unwrap();
+        let (samples, sample_rate) = decode_audio_to_f32_16k_mono(&wav).unwrap();
+        assert_eq!(sample_rate, TRANSCRIBE_SAMPLE_RATE);
+        assert_eq!(samples.len(), 4);
+        for (actual, expected) in samples.iter().zip([0.0f32, 0.25, -0.25, 0.5]) {
+            assert!((actual - expected).abs() < 1e-3);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

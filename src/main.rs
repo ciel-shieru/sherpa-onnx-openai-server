@@ -1,11 +1,12 @@
 use anyhow::Context;
 use sherpa_onnx_openai_server::{
     app::{build_router, state_from_parts},
+    asr::{MockTranscriber, SherpaTranscriber, Transcriber},
     config::AppConfig,
     tts::{MockSynthesizer, SherpaSynthesizer, SpeechSynthesizer},
 };
 use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -23,20 +24,42 @@ async fn main() -> anyhow::Result<()> {
         .bind_addr
         .parse()
         .context("BIND_ADDR must be host:port")?;
+
+    // One shared budget serializes every sherpa-onnx inference call (TTS and
+    // ASR alike). MAX_CONCURRENT_INFERENCE wins when set; otherwise the legacy
+    // MAX_CONCURRENT_SYNTHESIS value is reused.
+    let semaphore = Arc::new(Semaphore::new(config.max_concurrent_inference));
+
     let synthesizer: Arc<dyn SpeechSynthesizer> =
         if std::env::var("MOCK_TTS").as_deref() == Ok("true") {
             Arc::new(MockSynthesizer)
         } else {
             Arc::new(
-                SherpaSynthesizer::new(&config.tts, config.max_concurrent_synthesis)
+                SherpaSynthesizer::new(&config.tts, Arc::clone(&semaphore))
                     .context("failed to initialize Kokoro TTS model")?,
             )
         };
+
+    let mock_asr = std::env::var("MOCK_ASR").as_deref() == Ok("true");
+    let transcriber: Option<Arc<dyn Transcriber>> = if mock_asr {
+        Some(Arc::new(MockTranscriber))
+    } else {
+        match config.asr.as_ref() {
+            Some(asr_config) => Some(Arc::new(
+                SherpaTranscriber::new(asr_config, Arc::clone(&semaphore))
+                    .context("failed to initialize Qwen3-ASR model")?,
+            )),
+            None => None,
+        }
+    };
+
     let app = build_router(state_from_parts(
         synthesizer,
         config.model_aliases,
         config.voice_map,
         config.api_key,
+        transcriber,
+        config.asr_model_aliases,
     ));
 
     let listener = TcpListener::bind(addr)

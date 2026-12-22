@@ -6,6 +6,7 @@ use std::{
 };
 
 const DEFAULT_MODELS: [&str; 3] = ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"];
+const DEFAULT_ASR_MODELS: [&str; 2] = ["qwen3-asr-1.7b", "qwen3-asr"];
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -14,7 +15,10 @@ pub struct AppConfig {
     pub model_aliases: Vec<String>,
     pub voice_map: HashMap<String, i32>,
     pub max_concurrent_synthesis: usize,
+    pub max_concurrent_inference: usize,
     pub tts: KokoroConfig,
+    pub asr: Option<AsrConfig>,
+    pub asr_model_aliases: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +30,21 @@ pub struct KokoroConfig {
     pub lexicon: Option<String>,
     pub dict_dir: Option<String>,
     pub lang: Option<String>,
+    pub provider: String,
+    pub num_threads: i32,
+    pub debug: bool,
+}
+
+/// Qwen3-ASR configuration. Enabled when ASR_MODEL_DIR is set.
+#[derive(Debug, Clone)]
+pub struct AsrConfig {
+    pub model_dir: String,
+    pub conv_frontend: String,
+    pub encoder: String,
+    pub decoder: String,
+    pub tokenizer: String,
+    pub max_total_len: i32,
+    pub max_new_tokens: i32,
     pub provider: String,
     pub num_threads: i32,
     pub debug: bool,
@@ -52,6 +71,18 @@ impl AppConfig {
             .context("MAX_CONCURRENT_SYNTHESIS must be a positive integer")?;
         if max_concurrent_synthesis == 0 {
             bail!("MAX_CONCURRENT_SYNTHESIS must be greater than zero");
+        }
+        // One inference budget covers both TTS and ASR. MAX_CONCURRENT_INFERENCE
+        // takes precedence; MAX_CONCURRENT_SYNTHESIS stays as the fallback so
+        // existing deployments keep working.
+        let max_concurrent_inference = match optional_env("MAX_CONCURRENT_INFERENCE") {
+            Some(raw) => raw
+                .parse::<usize>()
+                .context("MAX_CONCURRENT_INFERENCE must be a positive integer")?,
+            None => max_concurrent_synthesis,
+        };
+        if max_concurrent_inference == 0 {
+            bail!("MAX_CONCURRENT_INFERENCE must be greater than zero");
         }
 
         let tts = KokoroConfig {
@@ -95,15 +126,95 @@ impl AppConfig {
                 .context("SHERPA_ONNX_DEBUG must be true or false")?,
         };
 
+        // ASR is enabled when ASR_MODEL_DIR is set. Without it the server stays
+        // TTS-only, exactly as before this feature existed.
+        let (asr, asr_model_aliases) = if optional_env("ASR_MODEL_DIR").is_some() {
+            let asr = AsrConfig::from_env()?;
+            let asr_model_aliases = parse_csv_env("ASR_MODEL_ALIASES").unwrap_or_else(|| {
+                DEFAULT_ASR_MODELS
+                    .iter()
+                    .map(|model| (*model).to_owned())
+                    .collect()
+            });
+            if asr_model_aliases.is_empty() {
+                bail!("ASR_MODEL_ALIASES must contain at least one model alias");
+            }
+            (Some(asr), asr_model_aliases)
+        } else {
+            (None, Vec::new())
+        };
+
         Ok(Self {
             bind_addr,
             api_key,
             model_aliases,
             voice_map,
             max_concurrent_synthesis,
+            max_concurrent_inference,
             tts,
+            asr,
+            asr_model_aliases,
         })
     }
+}
+
+impl AsrConfig {
+    fn from_env() -> Result<Self> {
+        let model_dir = optional_env("ASR_MODEL_DIR")
+            .context("ASR_MODEL_DIR is required when ASR is enabled")?;
+        ensure_dir("ASR_MODEL_DIR", &model_dir)?;
+
+        // sherpa-onnx defaults (512 / 128) truncate long conversational turns,
+        // so serve generous defaults of our own.
+        let max_total_len = env_or("ASR_MAX_TOTAL_LEN", "4096")
+            .parse::<i32>()
+            .context("ASR_MAX_TOTAL_LEN must be an integer")?;
+        if max_total_len <= 0 {
+            bail!("ASR_MAX_TOTAL_LEN must be greater than zero");
+        }
+        let max_new_tokens = env_or("ASR_MAX_NEW_TOKENS", "1024")
+            .parse::<i32>()
+            .context("ASR_MAX_NEW_TOKENS must be an integer")?;
+        if max_new_tokens <= 0 {
+            bail!("ASR_MAX_NEW_TOKENS must be greater than zero");
+        }
+
+        Ok(Self {
+            conv_frontend: asr_model_path("ASR_CONV_FRONTEND", &model_dir, "conv_frontend.onnx", true)?,
+            encoder: asr_model_path("ASR_ENCODER", &model_dir, "encoder.onnx", true)?,
+            decoder: asr_model_path("ASR_DECODER", &model_dir, "decoder.onnx", true)?,
+            tokenizer: asr_model_path("ASR_TOKENIZER", &model_dir, "tokenizer", false)?,
+            model_dir,
+            max_total_len,
+            max_new_tokens,
+            provider: env_or("SHERPA_ONNX_PROVIDER", "cuda"),
+            num_threads: env_or("SHERPA_ONNX_NUM_THREADS", "1")
+                .parse::<i32>()
+                .context("SHERPA_ONNX_NUM_THREADS must be an integer")?,
+            debug: env_or("SHERPA_ONNX_DEBUG", "false")
+                .parse::<bool>()
+                .context("SHERPA_ONNX_DEBUG must be true or false")?,
+        })
+    }
+}
+
+fn asr_model_path(env_key: &str, model_dir: &str, default_name: &str, must_be_file: bool) -> Result<String> {
+    if let Some(value) = optional_env(env_key) {
+        if must_be_file {
+            ensure_file(env_key, &value)?;
+        } else if !Path::new(&value).exists() {
+            bail!("{env_key} does not point to an existing path: {value}");
+        }
+        return Ok(value);
+    }
+
+    let path = Path::new(model_dir).join(default_name);
+    let value = path.to_string_lossy().into_owned();
+    let present = if must_be_file { path.is_file() } else { path.exists() };
+    if !present {
+        bail!("{env_key} is not set and no default model file was found at {value}");
+    }
+    Ok(value)
 }
 
 fn load_voice_map() -> Result<HashMap<String, i32>> {

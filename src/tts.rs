@@ -41,7 +41,7 @@ impl SpeechSynthesizer for MockSynthesizer {
 }
 
 impl SherpaSynthesizer {
-    pub fn new(config: &KokoroConfig, max_concurrent: usize) -> Result<Self> {
+    pub fn new(config: &KokoroConfig, semaphore: Arc<Semaphore>) -> Result<Self> {
         let sherpa_config = OfflineTtsConfig {
             model: OfflineTtsModelConfig {
                 kokoro: OfflineTtsKokoroModelConfig {
@@ -66,7 +66,7 @@ impl SherpaSynthesizer {
             .ok_or_else(|| anyhow!("failed to create sherpa-onnx OfflineTts"))?;
         Ok(Self {
             tts: Arc::new(tts),
-            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            semaphore,
         })
     }
 }
